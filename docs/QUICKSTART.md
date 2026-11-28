@@ -180,18 +180,18 @@ async fn main() -> Result<()> {
     });
 
     // Create todo
-    app.post("/todos", |mut req, res| async move {
+    app.post("/todos", |req, res| async move {
         #[derive(Deserialize)]
         struct CreateTodo { title: String }
         
-        let data: CreateTodo = req.json().await?;
+        let data: CreateTodo = req.json()?;
         let todo = Todo {
             id: uuid::Uuid::new_v4().to_string(),
             title: data.title,
             completed: false,
         };
         req.state.todos.write().insert(todo.id.clone(), todo.clone());
-        res.status(201).json(todo)
+        Ok(res.status(201).json(todo))
     });
 
     // Delete todo

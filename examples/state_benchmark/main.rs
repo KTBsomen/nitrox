@@ -201,6 +201,7 @@ async fn main() -> Result<()> {
         middlewares: Arc::new(Vec::new()),
         settings: nitrox::app::AppSettings::default(),
         state: Arc::new(()),
+        error_handler: None,
     });
 
     // ------------------------------------------------------------------
@@ -232,6 +233,7 @@ async fn main() -> Result<()> {
         middlewares: Arc::new(Vec::new()),
         settings: nitrox::app::AppSettings::default(),
         state: Arc::new(state),
+        error_handler: None,
     });
 
     println!("Running {} requests across {} concurrent workers...\n", TOTAL_REQUESTS, CONCURRENCY);

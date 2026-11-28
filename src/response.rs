@@ -12,6 +12,7 @@ pub struct Response {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    pub(crate) error: Option<Box<crate::error::Error>>,
 }
 
 impl Response {
@@ -21,6 +22,7 @@ impl Response {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: Bytes::new(),
+            error: None,
         }
     }
 
@@ -114,8 +116,12 @@ impl Response {
             }
             Err(e) => {
                 self.status = StatusCode::INTERNAL_SERVER_ERROR;
-                self.body = Bytes::from(format!(r#"{{"error":"Serialization error: {}"}}"#, e));
+                self.body = Bytes::from_static(br#"{"error":"Internal Server Error"}"#);
                 self = self.content_type("application/json; charset=utf-8");
+                self.error = Some(Box::new(crate::error::Error::Internal(format!(
+                    "JSON serialization error: {}",
+                    e
+                ))));
             }
         }
         self
@@ -289,6 +295,39 @@ impl Response {
     pub fn get_headers(&self) -> &HeaderMap {
         &self.headers
     }
+
+    /// Get the current body bytes
+    pub fn get_body(&self) -> &Bytes {
+        &self.body
+    }
+
+    #[inline]
+    pub(crate) fn with_static_json(mut self, json: Bytes) -> Self {
+        self.body = json;
+        self.content_type("application/json; charset=utf-8")
+    }
+
+    #[inline]
+    pub(crate) fn with_error(mut self, err: crate::error::Error) -> Self {
+        self.error = Some(Box::new(err));
+        self
+    }
+
+    #[inline]
+    pub(crate) fn take_error(&mut self) -> Option<crate::error::Error> {
+        self.error.take().map(|b| *b)
+    }
+
+    /// Preserve headers set by outer middlewares (CORS, request-id, helmet, etc.)
+    /// while resetting body/content-type and pre-setting status for `app.on_error`.
+    pub(crate) fn prepare_for_error_handler(mut self, status: u16) -> Self {
+        self.status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        self.body = Bytes::new();
+        self.headers.remove(header::CONTENT_TYPE);
+        self.headers.remove(header::CONTENT_LENGTH);
+        self.error = None;
+        self
+    }
 }
 
 impl Default for Response {
@@ -355,5 +394,40 @@ impl CookieOptions {
     pub fn same_site(mut self, same_site: &str) -> Self {
         self.same_site = Some(same_site.to_string());
         self
+    }
+}
+
+/// Conversion trait allowing route handlers and middlewares to return either
+/// [`Response`] directly or [`Result<Response>`](crate::error::Result).
+///
+/// Returning `Result<Response>` enables ergonomic `?` error propagation inside
+/// handlers and middlewares; `Err(err)` is automatically converted into an HTTP
+/// error response via `From<Error> for Response`.
+pub trait IntoResponse {
+    /// Convert this value into a [`Response`].
+    fn into_response(self) -> Response;
+}
+
+impl IntoResponse for Response {
+    #[inline]
+    fn into_response(self) -> Response {
+        self
+    }
+}
+
+impl IntoResponse for crate::error::Result<Response> {
+    #[inline]
+    fn into_response(self) -> Response {
+        match self {
+            Ok(res) => res,
+            Err(err) => err.into(),
+        }
+    }
+}
+
+impl IntoResponse for crate::error::Error {
+    #[inline]
+    fn into_response(self) -> Response {
+        self.into()
     }
 }

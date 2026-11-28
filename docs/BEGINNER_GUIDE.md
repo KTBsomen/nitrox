@@ -43,8 +43,8 @@ If you are coming from Node.js and Express:
 | **App State** | `app.locals.db = db;` *(untyped)* | `Nitrox::with_state(state)` *(strictly typed)* | Compiler verifies thread safety (`Send + Sync`) |
 | **State Access**| `req.app.locals.db` | `req.state.db` | Zero-clone atomic access with dot notation |
 | **Route Params** | `req.params.id` | `req.param("id")` | Clean Option-based extraction with zero panic risk |
-| **Query String** | `req.query.page` | `req.query("page")` | Built-in URL query decoding |
-| **JSON Body** | `req.body` (needs `express.json()`) | `req.json::<T>().await?` | Zero-copy deserialization directly into Rust structs |
+| **Query String** | `req.query.page` | `req.query::<T>()` / `req.query_param("page")` | Type-safe struct deserialization & URL decoding |
+| **JSON Body** | `req.body` (needs `express.json()`) | `req.json::<T>()?` *(with `Ok(res...)`)* | Synchronous typed deserialization directly into Rust structs |
 | **Middlewares** | `app.use(fn)` / `next()` callback | `app.use_middleware(fn)` / `next(req, res).await` | Async futures with compile-time type verification |
 | **Error Handling**| `try { ... } catch (err)` | `Result<Response, NitroxError>` & `?` | No unhandled runtime exceptions or silent crashes |
 
@@ -300,14 +300,17 @@ Every incoming request provides clean helper methods:
 | `req.path()` | `&str` | Path of the request (e.g., `"/api/users"`). |
 | `req.param("id")` | `Option<&str>` | Extracts URL path parameter `:id`. Returns `None` if not found. |
 | `req.params()` | `&HashMap<String, String>` | Map containing all path parameters. |
-| `req.query("search")` | `Option<&str>` | Extracts query string `?search=rust`. |
-| `req.queries()` | `&HashMap<String, String>` | Map containing all parsed query parameters. |
+| `req.query::<T>()` | `NitroxResult<T>` | Deserializes URL query parameters (flat, arrays `tags[]=a`, nested structs `filter[min]=10`) via `serde_qs`. |
+| `req.query_param("search")` | `Option<&str>` | Extracts a single query parameter `?search=rust`. |
+| `req.query_map()` / `req.queries()` | `&HashMap<String, String>` | Map containing all parsed query parameters. |
+| `req.uri().query()` | `Option<&str>` | Raw unparsed query string (essential for webhook/ECDSA signature verification). |
 | `req.header("authorization")` | `Option<&str>` | Case-insensitive lookup of request headers. |
 | `req.bearer_token()` | `Option<&str>` | Parses `Authorization: Bearer <token>` automatically! |
 | `req.content_type()` | `Option<&str>` | Returns the `Content-Type` header string. |
-| `req.json::<T>().await?` | `NitroxResult<T>` | Deserializes the request body directly into struct `T`. |
-| `req.body_string().await?` | `NitroxResult<String>` | Reads the request body as raw UTF-8 text. |
-| `req.body_bytes().await?` | `NitroxResult<Bytes>` | Reads raw binary request payload (useful for files or binary data). |
+| `req.json::<T>()` | `NitroxResult<T>` | Deserializes the request body directly into struct `T` (synchronous — no `.await`). |
+| `req.body_string()` | `NitroxResult<String>` | Reads the request body as an owned UTF-8 `String` (synchronous — no `.await`). |
+| `req.body_str()` | `NitroxResult<&str>` | Borrows the request body as UTF-8 `&str` with zero heap allocations. |
+| `req.body()` | `&Bytes` | Accesses raw binary request payload (useful for files or binary data). |
 | `req.set(value)` | `&mut Self` | Attaches custom data / extension to the request (like `req.user = user` in Express). Alias: `set_custom_data`. |
 | `req.must_get::<T>()` | `&T` | Retrieves mandatory custom data (panics with exact caller line if missing). Alias: `must_get_custom_data`. |
 | `req.get::<T>()` | `Option<&T>` | Retrieves optional custom data (returns `None` if missing). Alias: `get_custom_data`. |
@@ -362,7 +365,7 @@ If a client sends a request without the header, `.unwrap()` panics immediately. 
    ```
 3. **Use default values with `.unwrap_or_default()`:**
    ```rust
-   let count: u32 = req.query("count").and_then(|v| v.parse().ok()).unwrap_or_default(); // defaults to 0
+   let count: u32 = req.query_param("count").and_then(|v| v.parse().ok()).unwrap_or_default(); // defaults to 0
    ```
 
 ---
@@ -374,7 +377,7 @@ Rust has **no `null` or `undefined`**. Everything is wrapped in either an `Optio
 - `Option<T>`: Represents existence (`Some(value)`) or absence (`None`).
   - Example: `req.header("key")` returns `Option<&str>`.
 - `Result<T, E>`: Represents success (`Ok(value)`) or failure (`Err(error)`).
-  - Example: `req.json::<User>().await` returns `Result<User, NitroxError>`.
+  - Example: `req.json::<User>()` and `req.query::<SearchQuery>()` return `Result<T, NitroxError>`.
 
 ---
 
@@ -412,34 +415,97 @@ let Some(token) = req.bearer_token() else {
 
 ---
 
-### Gotcha 4: When and How to Use the `?` Operator
+### Gotcha 4: When and How to Use the `?` Operator (`Response` vs `Result<Response>`)
 
-The `?` operator is Rust's early-exit shortcut for `Result`:
+Nitrox handlers and middlewares support any return type implementing `IntoResponse` — which means **both** plain `Response` and `Result<Response>` (`NitroxResult<Response>`) are accepted.
+
+However, Rust enforces a strict rule on `?`: **you can only use `?` inside an `async move` block that returns `Result` (or `Option`)**.
+
+#### Why `?` Fails When You Return `res.json(...)` Directly
+
 ```rust
-let body: CreateUserDto = req.json().await?;
+// FAILS TO COMPILE:
+router.get("/ssv", |req, res| async move {
+    let params: SearchQuery = req.query()?; // Error: cannot use `?` in an async block returning `Response`
+    res.status(200).json(json!({ "success": true })) // <-- returns `Response`, not `Result`!
+});
 ```
-If `req.json().await` fails (for instance, the client sent invalid JSON syntax), the `?` operator immediately returns the `NitroxError` from your handler function. Nitrox automatically catches this and returns a clean `400 Bad Request` to the client.
 
-#### When can you NOT use `?` directly?
-When the error type does NOT match `NitroxError`. For example, a raw SQLx or MongoDB error:
+Because the last expression in the block is `res.status(200).json(...)` (type `Response`), Rust infers the async block's return type as `Response`, so `?` has nowhere to return `Err(...)`.
 
+#### The Right Way — Two Clean Patterns in Nitrox
+
+**Pattern A: Use `?` and wrap the final response in `Ok(...)` (Recommended for handlers that parse/query DB)**
 ```rust
-// Fails to compile if Error types don't match:
-let user = sqlx::query!("...").fetch_one(&db).await?; // Error: sqlx::Error != NitroxError
+router.get("/ssv", |req, res| async move {
+    // 1. Notice: req.query() and req.json() are synchronous (NO .await!)
+    let params: SearchQuery = req.query()?;
+
+    // 2. Any early return inside a `Result` block must also be Ok(...) or Err(...)
+    let Some(query_str) = params.q else {
+        return Ok(res.status(400).json(json!({ "error": "Missing q parameter" })));
+    };
+
+    // 3. Wrap the final Response in Ok(...)
+    Ok(res.status(200).json(json!({
+        "success": true,
+        "q": query_str,
+        "page": params.page
+    })))
+});
+```
+When `req.query()?` or `req.json()?` fails, `?` immediately exits with `Err(Error)`, Nitrox logs the full error on the server, and sends a safe generic `400 Bad Request` JSON response to the client by default (so internal struct names are never leaked).
+
+**Pattern B: Return plain `Response` without `?` (use `match` or `let ... else`)**
+```rust
+router.get("/ssv", |req, res| async move {
+    let params = match req.query::<AdmobSsvQuery>() {
+        Ok(p) => p,
+        Err(_) => return res.status(400).json(json!({ "error": "Invalid query parameters" })),
+    };
+
+    // Raw query string remains untouched for ECDSA/HMAC verification:
+    let raw_query = req.uri().query().unwrap_or("");
+
+    res.status(200).json(json!({ "success": true, "raw_len": raw_query.len(), "user": params.user_id }))
+});
 ```
 
-#### How to fix it:
-Convert the error using `.map_err()`:
+#### Using `?` on Third-Party Crates and `Option` Values (`.or_nitrox_error`)
+Third-party errors (`sqlx::Error`, `mongodb::error::Error`, `redis::RedisError`, `ParseIntError`) and `Option<T>` do not convert to `Error` automatically with bare `?`.
+
+Use Nitrox's built-in extension methods (included in `nitrox::prelude::*`):
+- `.or_nitrox_error(status)`: Converts `Err(e)` or `None` into a Nitrox `Error` with that HTTP status. Logs the real error on the server and returns only a safe generic HTTP message (`"Bad Request"`, `"Internal Server Error"`) to the client.
+- `.or_nitrox_error_message(status, "msg")`: Converts `Err(e)` or `None` while sending your explicit safe message `"msg"` to the client (and still keeping the real underlying error in server logs).
 
 ```rust
-let user = sqlx::query!("SELECT * FROM users WHERE id = $1", user_id)
-    .fetch_optional(&req.state.db)
+let user_id: i64 = req.param("id")
+    .or_nitrox_error_message(400, "Missing user id")?
+    .parse()
+    .or_nitrox_error_message(400, "User id must be a number")?;
+
+let user = fetch_user(&req.state.db, user_id)
     .await
-    .map_err(|e| NitroxError::Internal(format!("Database query failed: {}", e)))?;
+    .or_nitrox_error(500)?                 // DB failure -> logs real error, sends 500 "Internal Server Error"
+    .or_nitrox_error_message(404, "User not found")?; // None -> sends 404 "User not found"
 
-let Some(user) = user else {
-    return res.status(404).json(serde_json::json!({"error": "User not found"}));
-};
+Ok(res.json(user))
+```
+
+#### Global Custom Error Handler (`app.on_error`)
+To customize the error JSON shape across your whole app or send alerts (Sentry, OpenTelemetry), register `app.on_error(...)` once at startup:
+
+```rust
+app.on_error(|err, ctx, res| async move {
+    tracing::error!(method = %ctx.method, path = %ctx.path(), error = %err, "Request failed");
+
+    // `res` already keeps CORS / X-Request-Id headers and err.status_code()
+    res.json(serde_json::json!({
+        "ok": false,
+        "status": err.status_code(),
+        "error": err.public_message(),
+    }))
+});
 ```
 
 ---
@@ -452,7 +518,7 @@ Suppose a client sends `{"username": "somen"}`.
 
 #### The Trap:
 ```rust
-let body: serde_json::Value = req.json().await?;
+let body: serde_json::Value = req.json()?;
 
 // You want the string "somen", so you write:
 let username = body["username"].to_string(); 
@@ -492,10 +558,10 @@ struct CreateUserRequest {
     age: Option<u32>, // optional field
 }
 
-app.post("/users", |mut req, res| async move {
-    let payload: CreateUserRequest = req.json().await?;
+app.post("/users", |req, res| async move {
+    let payload: CreateUserRequest = req.json()?;
     // payload.username is guaranteed to be clean String "somen" without quotes!
-    res.status(201).json(serde_json::json!({ "created": payload.username }))
+    Ok(res.status(201).json(serde_json::json!({ "created": payload.username })))
 });
 ```
 
@@ -660,9 +726,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // POST /api/v1/articles (Protected with require_auth)
-    articles_router.post_with("/", require_auth, |mut req, res| async move {
+    articles_router.post_with("/", require_auth, |req, res| async move {
         // Safe typed parsing with ?
-        let payload: CreateArticleRequest = req.json().await?;
+        let payload: CreateArticleRequest = req.json()?;
 
         // Access shared state directly via req.state
         println!("Connecting to database at: {}", req.state.db_url);
@@ -673,7 +739,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             author: "Authenticated User".to_string(),
         };
 
-        res.status(201).json(created_article)
+        Ok(res.status(201).json(created_article))
     });
 
     // Mount sub-router at /api/v1/articles

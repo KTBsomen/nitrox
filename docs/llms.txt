@@ -28,14 +28,19 @@ When generating Rust code that uses Nitrox, ALWAYS adhere to the following rules
 - When using `serde_json::Value`:
   - `val["name"].to_string()` returns `"\"Alice\""` WITH LITERAL QUOTES. DO NOT use this for database queries or string comparisons.
   - ALWAYS use `val["name"].as_str()` which returns `Option<&str>` (`Some("Alice")`).
-- Prefer strongly typed structs: `#[derive(serde::Deserialize)] struct MyPayload { ... }` and parse with `let body: MyPayload = req.json().await?;`.
+- Prefer strongly typed structs: `#[derive(serde::Deserialize)] struct MyPayload { ... }` and parse with `let body: MyPayload = req.json()?;` or `let query: MyQuery = req.query()?;`.
+- Top-level extractors `req.json::<T>()` and `req.query::<T>()` (powered by `serde_qs`, supporting nested structs and `Vec<T>` arrays) are **synchronous** (`Result<T>`, NO `.await`); use supporting helpers `req.query_param("key")`, `req.query_map()` / `req.queries()`, and `req.uri().query()` for raw key-value or signature access.
 
 ### 4. Error Handling and Modern Rust
-- Use `?` for operations returning `NitroxResult<T>` (e.g. `req.json().await?`).
-- For third-party errors (SQLx, Mongo, Redis), convert them via:
-  `.map_err(|e| NitroxError::Internal(e.to_string()))?` or map them to HTTP responses.
+- Route handlers and middlewares accept any `IntoResponse` (`Response` OR `Result<Response>`).
+- **CRITICAL `?` RULE:** `req.json()` and `req.query()` return `Result<T>` synchronously (never `.await` them). If you use `?` inside a handler or middleware, the block's final return MUST be wrapped in `Ok(res...)` (and early returns must be `Ok(res...)` or `Err(...)`). If the block ends with plain `res.json(...)`, use `match` or `let ... else` instead of `?`.
+- **Converting third-party errors & `Option<T>`:** Use `NitroxResultExt` (already in `nitrox::prelude::*`):
+  - `.or_nitrox_error(status)?` — maps any `Result<T, E>` or `Option<T>` to HTTP `status`. Logs the full underlying error server-side and returns ONLY a safe generic message (`"Internal Server Error"`, `"Bad Request"`, etc.) to clients by default.
+  - `.or_nitrox_error_message(status, "msg")?` — exposes `"msg"` safely to clients while keeping the raw underlying error in server logs.
+  - Functions returning `anyhow::Result<T>` work with bare `?` (`500`).
+- **Global formatting (`app.on_error`):** Register `app.on_error(|err, ctx, res| async move { ... })` on `Nitrox` to format propagated `Err` responses (while preserving CORS/`X-Request-Id` headers). Explicit `res.status(400).json(...)` / `Ok(res.status(400).json(...))` responses are sent verbatim without triggering `on_error`.
 - Prefer `let else` over nested `match` or dangerous `.unwrap()`:
-  `let Some(id) = req.param("id") else { return res.status(400).json(json!({"error": "Missing ID"})); };`
+  `let Some(id) = req.param("id") else { return res.status(400).json(json!({"error": "Missing ID"})); };` (or `return Ok(...)` inside a `Result` handler).
 
 ### 5. Response Builder
 - Methods on `Response`:

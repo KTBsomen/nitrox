@@ -163,7 +163,8 @@
 //! - `req.method()` - HTTP method
 //! - `req.path()` - Request path
 //! - `req.param("name")` - URL parameters
-//! - `req.query_param("key")` - Query parameters
+//! - `req.query::<T>()` - Parse typed query parameters
+//! - `req.query_param("key")` / `req.query_map()` - Raw query parameters
 //! - `req.json::<T>()` - Parse JSON body
 //! - `req.header("name")` - Get header value
 //! - `req.bearer_token()` - Extract Bearer token
@@ -350,9 +351,9 @@ macro_rules! enable_jemalloc {
 /// - Serde traits and macros
 /// - Tracing macros
 pub mod prelude {
-    pub use crate::app::{Nitrox, RustyX};
+    pub use crate::app::{ErrorContext, Nitrox, RustyX};
     pub use crate::controllers::Controller;
-    pub use crate::error::{Error, Result};
+    pub use crate::error::{Error, NitroxResultExt, Result};
     pub use crate::middleware::{
         cors, cors_with_options, helmet, json, logger, rate_limiter, request_id, response_time,
         simple_rate_limit, timeout, CorsOptions, IntoMiddlewareChain, JsonOptions, Middleware,
@@ -360,7 +361,7 @@ pub mod prelude {
     };
     pub use crate::models::Model;
     pub use crate::request::Request;
-    pub use crate::response::{CookieOptions, Response};
+    pub use crate::response::{CookieOptions, IntoResponse, Response};
     pub use crate::router::{RouteBuilder, Router};
     pub use crate::static_files::{static_handler, StaticConfig};
     pub use crate::upload::{

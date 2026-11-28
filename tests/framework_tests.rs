@@ -321,3 +321,179 @@ async fn test_custom_data_propagation_and_cross_route_isolation() {
     let res_b = handler_b(req_b, Response::new()).await;
     assert_eq!(res_b.get_status(), hyper::StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_typed_query_deserialization_through_router() {
+    #[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq)]
+    struct AdmobSsvQuery {
+        ad_network: Option<String>,
+        reward_amount: Option<u64>,
+        user_id: Option<String>,
+        signature: Option<String>,
+    }
+
+    let mut router = Router::<()>::new();
+    router.get("/ssv", |req: Request<()>, res: Response| async move {
+        match req.query::<AdmobSsvQuery>() {
+            Ok(params) => {
+                assert_eq!(req.query_param("user_id"), Some("u_42"));
+                assert_eq!(
+                    req.query_map().get("ad_network").map(String::as_str),
+                    Some("admob")
+                );
+                res.status(200).json(params)
+            }
+            Err(e) => res.status(e.status_code()).send(e.to_string()),
+        }
+    });
+
+    let (handler, _) = router
+        .find_route(&hyper::Method::GET, "/ssv")
+        .expect("Route /ssv must be found");
+
+    let req = Request::mock_stateless(
+        hyper::Method::GET,
+        "/ssv?ad_network=admob&reward_amount=100&user_id=u_42",
+    );
+    let res = handler(req, Response::new()).await;
+    assert_eq!(res.get_status(), hyper::StatusCode::OK);
+
+    let bad_req = Request::mock_stateless(hyper::Method::GET, "/ssv?reward_amount=invalid");
+    let bad_res = handler(bad_req, Response::new()).await;
+    assert_eq!(bad_res.get_status(), hyper::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_question_mark_error_propagation_with_into_response() {
+    #[derive(serde::Deserialize, serde::Serialize, Debug)]
+    struct SearchQuery {
+        page: Option<u32>,
+        tags: Option<Vec<String>>,
+    }
+
+    let mut router = Router::<()>::new();
+
+    // Handler uses `?` directly and wraps the success path in `Ok(...)`
+    router.get("/search", |req: Request<()>, res: Response| async move {
+        let params: SearchQuery = req.query()?;
+        Ok(res.status(200).json(params))
+    });
+
+    // Middleware using `?` in a tuple chain alongside a Response-returning middleware
+    let guard_mw = |req: Request<()>, res: Response, next: Next<()>| async move {
+        let _params: SearchQuery = req.query()?;
+        Ok(next(req, res).await)
+    };
+    let tag_mw = |mut req: Request<()>, res: Response, next: Next<()>| async move {
+        req.set("tagged".to_string());
+        next(req, res).await
+    };
+    router.get_with(
+        "/guarded-search",
+        (guard_mw, tag_mw),
+        |req: Request<()>, res: Response| async move {
+            let params: SearchQuery = req.query()?;
+            let tag = req.must_get::<String>();
+            Ok(res.status(200).json(serde_json::json!({
+                "tag": tag,
+                "page": params.page,
+            })))
+        },
+    );
+
+    let (handler, _) = router
+        .find_route(&hyper::Method::GET, "/search")
+        .expect("Route /search must be found");
+
+    let ok_req = Request::mock_stateless(hyper::Method::GET, "/search?page=2&tags[]=a&tags[]=b");
+    let ok_res = handler(ok_req, Response::new()).await;
+    assert_eq!(ok_res.get_status(), hyper::StatusCode::OK);
+
+    // Invalid query triggers `?` early return -> Error::ParseError -> HTTP 400
+    let err_req = Request::mock_stateless(hyper::Method::GET, "/search?page=not_a_number");
+    let err_res = handler(err_req, Response::new()).await;
+    assert_eq!(err_res.get_status(), hyper::StatusCode::BAD_REQUEST);
+
+    let (guarded_handler, _) = router
+        .find_route(&hyper::Method::GET, "/guarded-search")
+        .expect("Route /guarded-search must be found");
+    let guarded_ok = Request::mock_stateless(hyper::Method::GET, "/guarded-search?page=5");
+    let guarded_res = guarded_handler(guarded_ok, Response::new()).await;
+    assert_eq!(guarded_res.get_status(), hyper::StatusCode::OK);
+
+    let guarded_err = Request::mock_stateless(hyper::Method::GET, "/guarded-search?page=bad");
+    let guarded_err_res = guarded_handler(guarded_err, Response::new()).await;
+    assert_eq!(guarded_err_res.get_status(), hyper::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_or_nitrox_error_and_safe_default_responses() {
+    use nitrox::prelude::NitroxResultExt;
+
+    let mut router = Router::<()>::new();
+
+    let auth_mw = |req: Request<()>, res: Response, next: Next<()>| async move {
+        let token = req
+            .bearer_token()
+            .or_nitrox_error_message(401, "Missing Bearer token")?;
+        if token != "secret" {
+            return Ok(res.status(403).json(serde_json::json!({ "error": "Forbidden token" })));
+        }
+        Ok(next(req, res).await)
+    };
+
+    router.get_with("/items/:id", auth_mw, |req: Request<()>, res: Response| async move {
+        let id: u64 = req
+            .param("id")
+            .or_nitrox_error(400)?
+            .parse()
+            .or_nitrox_error_message(400, "Item id must be a positive integer")?;
+
+        if id == 99 {
+            // Simulate internal DB error that must never leak to clients by default
+            let db_res: std::result::Result<(), &str> =
+                Err("postgres://admin:pass@10.0.0.9/prod failed");
+            db_res.or_nitrox_error(500)?;
+        }
+
+        let item = if id == 1 { Some("Widget") } else { None };
+        let name = item.or_nitrox_error_message(404, "Item not found")?;
+
+        Ok(res.status(200).json(serde_json::json!({ "id": id, "name": name })))
+    });
+
+    let (handler, params) = router
+        .find_route(&hyper::Method::GET, "/items/1")
+        .expect("Route must match");
+
+    // 1. Missing token -> middleware uses or_nitrox_error_message(401, ...)
+    let mut no_auth = Request::mock_stateless(hyper::Method::GET, "/items/1");
+    no_auth.set_params(params.clone());
+    let no_auth_res = handler(no_auth, Response::new()).await;
+    assert_eq!(no_auth_res.get_status().as_u16(), 401);
+    assert_eq!(
+        std::str::from_utf8(no_auth_res.get_body()).unwrap(),
+        r#"{"error":"Missing Bearer token"}"#
+    );
+
+    // 2. Internal 500 error -> sanitized automatically (no DB URL in response!)
+    let (h_99, p_99) = router.find_route(&hyper::Method::GET, "/items/99").unwrap();
+    let mut req_99 = Request::mock_stateless(hyper::Method::GET, "/items/99");
+    req_99.set_params(p_99);
+    // Test via direct handler with Authorization header
+    let app = Nitrox::new();
+    app.get("/db-boom", |_req, _res| async move {
+        let db_res: std::result::Result<(), &str> = Err("secret-db-host-10.0.0.9");
+        db_res.or_nitrox_error(500)?;
+        Ok(Response::new())
+    });
+    let state = app.build_server_state();
+    let (h_boom, _) = state.router.find_route(&hyper::Method::GET, "/db-boom").unwrap();
+    let boom_res = h_boom(Request::mock_stateless(hyper::Method::GET, "/db-boom"), Response::new()).await;
+    assert_eq!(boom_res.get_status().as_u16(), 500);
+    assert_eq!(
+        std::str::from_utf8(boom_res.get_body()).unwrap(),
+        r#"{"error":"Internal Server Error"}"#
+    );
+    let _ = (h_99, req_99);
+}

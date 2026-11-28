@@ -94,15 +94,18 @@ impl<S> Request<S> {
     pub fn path(&self) -> &str;
     pub fn param(&self, key: &str) -> Option<&str>;
     pub fn params(&self) -> &HashMap<String, String>;
-    pub fn query(&self, key: &str) -> Option<&str>;
+    pub fn query<T: DeserializeOwned>(&self) -> Result<T>;
+    pub fn query_param(&self, key: &str) -> Option<&str>;
+    pub fn query_map(&self) -> &HashMap<String, String>;
     pub fn queries(&self) -> &HashMap<String, String>;
     pub fn header(&self, key: &str) -> Option<&str>;
     pub fn headers(&self) -> &HashMap<String, String>;
     pub fn bearer_token(&self) -> Option<&str>;
     pub fn content_type(&self) -> Option<&str>;
-    pub async fn json<T: DeserializeOwned>(&mut self) -> Result<T>;
-    pub async fn body_string(&mut self) -> Result<String>;
-    pub async fn body_bytes(&mut self) -> Result<Bytes>;
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T>;
+    pub fn body_string(&self) -> Result<String>;
+    pub fn body_str(&self) -> Result<&str>;
+    pub fn body(&self) -> &Bytes;
     pub fn state(&self) -> &S;
     pub fn set<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> &mut Self;
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T>;
@@ -118,14 +121,23 @@ impl Response {
     pub fn new() -> Self;
     pub fn status(self, code: u16) -> Self;
     pub fn header(self, key: &str, value: &str) -> Self;
-    pub fn send(self, body: impl Into<String>) -> Result<Self>;
-    pub fn send_bytes(self, bytes: impl Into<Bytes>) -> Result<Self>;
-    pub fn html(self, body: impl Into<String>) -> Result<Self>;
-    pub fn json<T: Serialize>(self, data: T) -> Result<Self>;
+    pub fn send(self, body: impl Into<String>) -> Self;
+    pub fn send_bytes(self, bytes: impl Into<Bytes>) -> Self;
+    pub fn html(self, body: impl Into<String>) -> Self;
+    pub fn json<T: Serialize>(self, data: T) -> Self;
     pub fn cookie(self, name: &str, value: &str, options: CookieOptions) -> Self;
-    pub fn redirect(self, location: &str) -> Result<Self>;
+    pub fn redirect(self, location: &str) -> Self;
     pub fn cors(self, origin: &str) -> Self;
 }
+
+// Error Extension Trait (in nitrox::prelude::*)
+pub trait NitroxResultExt<T> {
+    fn or_nitrox_error(self, status: u16) -> Result<T>;
+    fn or_nitrox_error_message(self, status: u16, message: impl Into<String>) -> Result<T>;
+}
+
+// Global Error Hook on Nitrox<S>:
+// app.on_error(|err, ctx, res| async move { res.json(json!({ "error": err.public_message() })) });
 ```
 
 ---
@@ -238,9 +250,9 @@ pub fn create_user_router() -> Router<AppState> {
         res.json(serde_json::json!({ "user": "current_authenticated_user" }))
     });
 
-    router.post_with("/", require_auth, |mut req, res| async move {
-        let payload: CreateUserDto = req.json().await?;
-        res.status(201).json(serde_json::json!({ "created": payload.username }))
+    router.post_with("/", require_auth, |req, res| async move {
+        let payload: CreateUserDto = req.json()?;
+        Ok(res.status(201).json(serde_json::json!({ "created": payload.username })))
     });
 
     router

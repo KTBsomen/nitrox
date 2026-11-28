@@ -5,7 +5,7 @@
 use crate::app::HandlerFn;
 use crate::middleware::{compose_middleware_chain, IntoMiddlewareChain, MiddlewareFn, Next};
 use crate::request::Request;
-use crate::response::Response;
+use crate::response::{IntoResponse, Response};
 
 use hyper::Method;
 use matchit::Router as MatchitRouter;
@@ -94,22 +94,25 @@ impl<S: Send + Sync + 'static> Router<S> {
     /// Register a router-level middleware that runs for all routes mounted on or added to this router.
     ///
     /// Router middlewares execute in the order they are registered (FIFO).
-    pub fn use_middleware<F, Fut>(&mut self, middleware: F) -> &mut Self
+    pub fn use_middleware<F, Fut, Res>(&mut self, middleware: F) -> &mut Self
     where
         F: Fn(Request<S>, Response, Next<S>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
         self.middlewares.push(Arc::new(move |req, res, next| {
-            Box::pin(middleware(req, res, next))
+            let fut = middleware(req, res, next);
+            Box::pin(async move { fut.await.into_response() })
         }));
         self
     }
 
     /// Express-style alias for [`use_middleware`].
-    pub fn r#use<F, Fut>(&mut self, middleware: F) -> &mut Self
+    pub fn r#use<F, Fut, Res>(&mut self, middleware: F) -> &mut Self
     where
         F: Fn(Request<S>, Response, Next<S>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
         self.use_middleware(middleware)
     }
@@ -163,142 +166,161 @@ impl<S: Send + Sync + 'static> Router<S> {
         }
     }
 
-    /// Register a GET route
-    pub fn get<F, Fut>(&mut self, path: &str, handler: F) -> &mut Self
+    fn register_route<F, Fut, Res>(&mut self, method: Method, path: &str, handler: F) -> &mut Self
     where
         F: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
         self.add_route(
-            Method::GET,
+            method,
             path,
-            Arc::new(move |req, res| Box::pin(handler(req, res))),
+            Arc::new(move |req, res| {
+                let fut = handler(req, res);
+                Box::pin(async move { fut.await.into_response() })
+            }),
         );
         self
+    }
+
+    fn register_with<M, H, Fut, Res>(
+        &mut self,
+        method: Method,
+        path: &str,
+        middlewares: M,
+        handler: H,
+    ) -> &mut Self
+    where
+        M: IntoMiddlewareChain<S>,
+        H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
+    {
+        let terminal: HandlerFn<S> = Arc::new(move |req, res| {
+            let fut = handler(req, res);
+            Box::pin(async move { fut.await.into_response() })
+        });
+        let route_handler = compose_middleware_chain(middlewares.into_middleware_chain(), terminal);
+        self.add_route(method, path, route_handler);
+        self
+    }
+
+    /// Register a GET route
+    pub fn get<F, Fut, Res>(&mut self, path: &str, handler: F) -> &mut Self
+    where
+        F: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
+    {
+        self.register_route(Method::GET, path, handler)
     }
 
     /// Register a POST route
-    pub fn post<F, Fut>(&mut self, path: &str, handler: F) -> &mut Self
+    pub fn post<F, Fut, Res>(&mut self, path: &str, handler: F) -> &mut Self
     where
         F: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        self.add_route(
-            Method::POST,
-            path,
-            Arc::new(move |req, res| Box::pin(handler(req, res))),
-        );
-        self
+        self.register_route(Method::POST, path, handler)
     }
 
     /// Register a PUT route
-    pub fn put<F, Fut>(&mut self, path: &str, handler: F) -> &mut Self
+    pub fn put<F, Fut, Res>(&mut self, path: &str, handler: F) -> &mut Self
     where
         F: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        self.add_route(
-            Method::PUT,
-            path,
-            Arc::new(move |req, res| Box::pin(handler(req, res))),
-        );
-        self
+        self.register_route(Method::PUT, path, handler)
     }
 
     /// Register a DELETE route
-    pub fn delete<F, Fut>(&mut self, path: &str, handler: F) -> &mut Self
+    pub fn delete<F, Fut, Res>(&mut self, path: &str, handler: F) -> &mut Self
     where
         F: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        self.add_route(
-            Method::DELETE,
-            path,
-            Arc::new(move |req, res| Box::pin(handler(req, res))),
-        );
-        self
+        self.register_route(Method::DELETE, path, handler)
     }
 
     /// Register a PATCH route
-    pub fn patch<F, Fut>(&mut self, path: &str, handler: F) -> &mut Self
+    pub fn patch<F, Fut, Res>(&mut self, path: &str, handler: F) -> &mut Self
     where
         F: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        self.add_route(
-            Method::PATCH,
-            path,
-            Arc::new(move |req, res| Box::pin(handler(req, res))),
-        );
-        self
+        self.register_route(Method::PATCH, path, handler)
     }
 
     /// Register a GET route with route-level middleware(s).
     ///
     /// Accepts a single middleware, a tuple of middlewares `(mw1, mw2)`, or a `Vec<MiddlewareFn<S>>`.
     /// Preserves direct `|req, res|` closure type inference without requiring type annotations.
-    pub fn get_with<M, H, Fut>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
+    pub fn get_with<M, H, Fut, Res>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
     where
         M: IntoMiddlewareChain<S>,
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(middlewares.into_middleware_chain(), terminal);
-        self.add_route(Method::GET, path, route_handler);
-        self
+        self.register_with(Method::GET, path, middlewares, handler)
     }
 
     /// Register a POST route with route-level middleware(s).
-    pub fn post_with<M, H, Fut>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
+    pub fn post_with<M, H, Fut, Res>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
     where
         M: IntoMiddlewareChain<S>,
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(middlewares.into_middleware_chain(), terminal);
-        self.add_route(Method::POST, path, route_handler);
-        self
+        self.register_with(Method::POST, path, middlewares, handler)
     }
 
     /// Register a PUT route with route-level middleware(s).
-    pub fn put_with<M, H, Fut>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
+    pub fn put_with<M, H, Fut, Res>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
     where
         M: IntoMiddlewareChain<S>,
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(middlewares.into_middleware_chain(), terminal);
-        self.add_route(Method::PUT, path, route_handler);
-        self
+        self.register_with(Method::PUT, path, middlewares, handler)
     }
 
     /// Register a DELETE route with route-level middleware(s).
-    pub fn delete_with<M, H, Fut>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
+    pub fn delete_with<M, H, Fut, Res>(
+        &mut self,
+        path: &str,
+        middlewares: M,
+        handler: H,
+    ) -> &mut Self
     where
         M: IntoMiddlewareChain<S>,
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(middlewares.into_middleware_chain(), terminal);
-        self.add_route(Method::DELETE, path, route_handler);
-        self
+        self.register_with(Method::DELETE, path, middlewares, handler)
     }
 
     /// Register a PATCH route with route-level middleware(s).
-    pub fn patch_with<M, H, Fut>(&mut self, path: &str, middlewares: M, handler: H) -> &mut Self
+    pub fn patch_with<M, H, Fut, Res>(
+        &mut self,
+        path: &str,
+        middlewares: M,
+        handler: H,
+    ) -> &mut Self
     where
         M: IntoMiddlewareChain<S>,
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(middlewares.into_middleware_chain(), terminal);
-        self.add_route(Method::PATCH, path, route_handler);
-        self
+        self.register_with(Method::PATCH, path, middlewares, handler)
     }
 
     /// Create a fluent route builder for attaching chained middlewares or multiple HTTP verbs on a path.
@@ -331,13 +353,15 @@ pub struct RouteBuilder<'a, S> {
 
 impl<'a, S: Send + Sync + 'static> RouteBuilder<'a, S> {
     /// Attach a middleware to this route. Can be called repeatedly to chain middlewares in FIFO order.
-    pub fn use_middleware<F, Fut>(mut self, middleware: F) -> Self
+    pub fn use_middleware<F, Fut, Res>(mut self, middleware: F) -> Self
     where
         F: Fn(Request<S>, Response, Next<S>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
         self.middlewares.push(Arc::new(move |req, res, next| {
-            Box::pin(middleware(req, res, next))
+            let fut = middleware(req, res, next);
+            Box::pin(async move { fut.await.into_response() })
         }));
         self
     }
@@ -348,64 +372,69 @@ impl<'a, S: Send + Sync + 'static> RouteBuilder<'a, S> {
         self
     }
 
-    /// Register a GET handler on this route.
-    pub fn get<H, Fut>(self, handler: H) -> Self
+    fn register_verb<H, Fut, Res>(self, method: Method, handler: H) -> Self
     where
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
+        let terminal: HandlerFn<S> = Arc::new(move |req, res| {
+            let fut = handler(req, res);
+            Box::pin(async move { fut.await.into_response() })
+        });
         let route_handler = compose_middleware_chain(self.middlewares.clone(), terminal);
-        self.router.add_route(Method::GET, &self.path, route_handler);
+        self.router.add_route(method, &self.path, route_handler);
         self
+    }
+
+    /// Register a GET handler on this route.
+    pub fn get<H, Fut, Res>(self, handler: H) -> Self
+    where
+        H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
+    {
+        self.register_verb(Method::GET, handler)
     }
 
     /// Register a POST handler on this route.
-    pub fn post<H, Fut>(self, handler: H) -> Self
+    pub fn post<H, Fut, Res>(self, handler: H) -> Self
     where
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(self.middlewares.clone(), terminal);
-        self.router.add_route(Method::POST, &self.path, route_handler);
-        self
+        self.register_verb(Method::POST, handler)
     }
 
     /// Register a PUT handler on this route.
-    pub fn put<H, Fut>(self, handler: H) -> Self
+    pub fn put<H, Fut, Res>(self, handler: H) -> Self
     where
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(self.middlewares.clone(), terminal);
-        self.router.add_route(Method::PUT, &self.path, route_handler);
-        self
+        self.register_verb(Method::PUT, handler)
     }
 
     /// Register a DELETE handler on this route.
-    pub fn delete<H, Fut>(self, handler: H) -> Self
+    pub fn delete<H, Fut, Res>(self, handler: H) -> Self
     where
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(self.middlewares.clone(), terminal);
-        self.router.add_route(Method::DELETE, &self.path, route_handler);
-        self
+        self.register_verb(Method::DELETE, handler)
     }
 
     /// Register a PATCH handler on this route.
-    pub fn patch<H, Fut>(self, handler: H) -> Self
+    pub fn patch<H, Fut, Res>(self, handler: H) -> Self
     where
         H: Fn(Request<S>, Response) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Response> + Send + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse,
     {
-        let terminal: HandlerFn<S> = Arc::new(move |req, res| Box::pin(handler(req, res)));
-        let route_handler = compose_middleware_chain(self.middlewares.clone(), terminal);
-        self.router.add_route(Method::PATCH, &self.path, route_handler);
-        self
+        self.register_verb(Method::PATCH, handler)
     }
 }
 

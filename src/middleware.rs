@@ -5,7 +5,7 @@
 pub mod rate_limit;
 
 use crate::request::Request;
-use crate::response::Response;
+use crate::response::{IntoResponse, Response};
 
 use async_trait::async_trait;
 use std::future::Future;
@@ -399,14 +399,18 @@ pub trait IntoMiddlewareChain<S> {
     fn into_middleware_chain(self) -> Vec<MiddlewareFn<S>>;
 }
 
-impl<S, F, Fut> IntoMiddlewareChain<S> for F
+impl<S, F, Fut, Res> IntoMiddlewareChain<S> for F
 where
     S: Send + Sync + 'static,
     F: Fn(Request<S>, Response, Next<S>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
+    Fut: Future<Output = Res> + Send + 'static,
+    Res: IntoResponse,
 {
     fn into_middleware_chain(self) -> Vec<MiddlewareFn<S>> {
-        vec![Arc::new(move |req, res, next| Box::pin(self(req, res, next)))]
+        vec![Arc::new(move |req, res, next| {
+            let fut = self(req, res, next);
+            Box::pin(async move { fut.await.into_response() })
+        })]
     }
 }
 
@@ -423,19 +427,23 @@ impl<S: Send + Sync + 'static> IntoMiddlewareChain<S> for Vec<MiddlewareFn<S>> {
 }
 
 macro_rules! impl_into_middleware_chain_tuple {
-    ($($idx:tt: $M:ident, $Fut:ident),+) => {
-        impl<S, $($M, $Fut),+> IntoMiddlewareChain<S> for ($($M),+)
+    ($($idx:tt: $M:ident, $Fut:ident, $Res:ident),+) => {
+        impl<S, $($M, $Fut, $Res),+> IntoMiddlewareChain<S> for ($($M),+)
         where
             S: Send + Sync + 'static,
             $(
                 $M: Fn(Request<S>, Response, Next<S>) -> $Fut + Send + Sync + 'static,
-                $Fut: Future<Output = Response> + Send + 'static,
+                $Fut: Future<Output = $Res> + Send + 'static,
+                $Res: IntoResponse,
             )+
         {
             fn into_middleware_chain(self) -> Vec<MiddlewareFn<S>> {
                 vec![
                     $(
-                        Arc::new(move |req, res, next| Box::pin(self.$idx(req, res, next))),
+                        Arc::new(move |req, res, next| {
+                            let fut = self.$idx(req, res, next);
+                            Box::pin(async move { fut.await.into_response() })
+                        }),
                     )+
                 ]
             }
@@ -443,13 +451,13 @@ macro_rules! impl_into_middleware_chain_tuple {
     };
 }
 
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2);
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2, 2: M3, F3);
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2, 2: M3, F3, 3: M4, F4);
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2, 2: M3, F3, 3: M4, F4, 4: M5, F5);
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2, 2: M3, F3, 3: M4, F4, 4: M5, F5, 5: M6, F6);
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2, 2: M3, F3, 3: M4, F4, 4: M5, F5, 5: M6, F6, 6: M7, F7);
-impl_into_middleware_chain_tuple!(0: M1, F1, 1: M2, F2, 2: M3, F3, 3: M4, F4, 4: M5, F5, 5: M6, F6, 6: M7, F7, 7: M8, F8);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2, 2: M3, F3, R3);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2, 2: M3, F3, R3, 3: M4, F4, R4);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2, 2: M3, F3, R3, 3: M4, F4, R4, 4: M5, F5, R5);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2, 2: M3, F3, R3, 3: M4, F4, R4, 4: M5, F5, R5, 5: M6, F6, R6);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2, 2: M3, F3, R3, 3: M4, F4, R4, 4: M5, F5, R5, 5: M6, F6, R6, 6: M7, F7, R7);
+impl_into_middleware_chain_tuple!(0: M1, F1, R1, 1: M2, F2, R2, 2: M3, F3, R3, 3: M4, F4, R4, 4: M5, F5, R5, 5: M6, F6, R6, 6: M7, F7, R7, 7: M8, F8, R8);
 
 /// Pre-composes an ordered list of middleware functions with a terminal route handler.
 ///

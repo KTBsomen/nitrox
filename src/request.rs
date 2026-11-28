@@ -56,19 +56,32 @@ impl Request<()> {
 impl<S> Request<S> {
     /// Create a mock request with application state attached for unit testing.
     pub fn mock(method: Method, path: &str, state: Arc<S>) -> Self {
+        let uri: Uri = path.parse().unwrap_or_default();
+        let query = Self::parse_query_map(&uri);
         Self {
             method,
-            uri: path.parse().unwrap_or_default(),
+            uri,
             version: Version::HTTP_11,
             headers: HeaderMap::new(),
             body: Bytes::new(),
             params: HashMap::new(),
-            query: HashMap::new(),
+            query,
             remote_addr: "127.0.0.1:8080".parse().unwrap(),
             state,
             extensions: Extensions::new(),
         }
     }
+
+    fn parse_query_map(uri: &Uri) -> HashMap<String, String> {
+        uri.query()
+            .map(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .into_owned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Create a new Request from a hyper request with application state attached
     pub async fn from_hyper_with_state(
         req: hyper::Request<Incoming>,
@@ -78,15 +91,7 @@ impl<S> Request<S> {
         let (parts, body) = req.into_parts();
 
         // Parse query string only if present
-        let query = parts
-            .uri
-            .query()
-            .map(|q| {
-                url::form_urlencoded::parse(q.as_bytes())
-                    .into_owned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let query = Self::parse_query_map(&parts.uri);
 
         // Fast path: if the body stream is already at EOF (e.g. GET/HEAD/empty requests),
         // skip allocating and awaiting the stream collector entirely.
@@ -233,16 +238,44 @@ impl<S> Request<S> {
         self.params = params;
     }
 
-    /// Get query parameters
+    /// Parse query parameters into a typed struct.
+    ///
+    /// Mirrors [`Request::json`], supporting both type inference
+    /// (`let q: MyQuery = req.query()?;`) and turbofish syntax (`req.query::<MyQuery>()`).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// #[derive(Deserialize)]
+    /// struct SearchQuery {
+    ///     page: Option<u32>,
+    ///     q: Option<String>,
+    /// }
+    ///
+    /// let params: SearchQuery = req.query()?;
+    /// ```
+    pub fn query<T: DeserializeOwned>(&self) -> Result<T> {
+        let raw = self.uri.query().unwrap_or("");
+        serde_qs::from_str(raw)
+            .map_err(|e| Error::ParseError(format!("Query parse error: {}", e)))
+    }
+
+    /// Get all query parameters as a key-value map.
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// // For URL "/users?page=1&limit=10"
-    /// let page = req.query().get("page");
+    /// let page = req.query_map().get("page");
     /// ```
-    pub fn query(&self) -> &HashMap<String, String> {
+    pub fn query_map(&self) -> &HashMap<String, String> {
         &self.query
+    }
+
+    /// Alias for [`Request::query_map`].
+    #[inline]
+    pub fn queries(&self) -> &HashMap<String, String> {
+        self.query_map()
     }
 
     /// Get a specific query parameter
@@ -511,5 +544,94 @@ mod tests {
         let req = Request::mock_stateless(Method::GET, "/api/users/me");
         // Should panic with rich diagnostic message
         let _ = req.must_get::<TestUser>();
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct TypedQuerySample {
+        user_id: Option<String>,
+        reward_amount: Option<u64>,
+        verified: Option<bool>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct NestedFilter {
+        status: String,
+        min: u32,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct ComplexQsQuery {
+        tags: Option<Vec<String>>,
+        filter: Option<NestedFilter>,
+    }
+
+    #[test]
+    fn test_typed_query_and_supporting_methods() {
+        let req = Request::mock_stateless(
+            Method::GET,
+            "/ssv?user_id=alice%20smith&reward_amount=250&verified=true",
+        );
+
+        // 1. Type-inferred call (same convention as req.json())
+        let inferred: TypedQuerySample = req.query().expect("query should deserialize");
+        assert_eq!(inferred.user_id.as_deref(), Some("alice smith"));
+        assert_eq!(inferred.reward_amount, Some(250));
+        assert_eq!(inferred.verified, Some(true));
+
+        // 2. Turbofish call
+        let turbo = req.query::<TypedQuerySample>().expect("query should deserialize");
+        assert_eq!(turbo, inferred);
+
+        // 3. Supporting map/param methods
+        assert_eq!(req.query_param("user_id"), Some("alice smith"));
+        assert_eq!(
+            req.query_map().get("reward_amount").map(String::as_str),
+            Some("250")
+        );
+        assert_eq!(req.queries().get("verified").map(String::as_str), Some("true"));
+
+        // 4. Empty query string cleanly yields None for optional fields
+        let empty_req = Request::mock_stateless(Method::GET, "/ssv");
+        let empty: TypedQuerySample = empty_req.query().expect("empty query should deserialize");
+        assert_eq!(
+            empty,
+            TypedQuerySample {
+                user_id: None,
+                reward_amount: None,
+                verified: None,
+            }
+        );
+
+        // 5. Nested structs and arrays powered by serde_qs
+        let qs_req = Request::mock_stateless(
+            Method::GET,
+            "/search?tags[]=rust&tags[]=web&filter[status]=active&filter[min]=10",
+        );
+        let parsed_qs: ComplexQsQuery = qs_req.query().expect("nested/array qs should deserialize");
+        assert_eq!(
+            parsed_qs,
+            ComplexQsQuery {
+                tags: Some(vec!["rust".to_string(), "web".to_string()]),
+                filter: Some(NestedFilter {
+                    status: "active".to_string(),
+                    min: 10,
+                }),
+            }
+        );
+
+        // 6. Repeated keys without brackets into Vec
+        let repeated_req = Request::mock_stateless(Method::GET, "/search?tags=a&tags=b");
+        let parsed_repeated: ComplexQsQuery = repeated_req
+            .query()
+            .expect("repeated keys should deserialize into Vec");
+        assert_eq!(
+            parsed_repeated.tags,
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+
+        // 7. Invalid typed field produces ParseError (HTTP 400)
+        let bad_req = Request::mock_stateless(Method::GET, "/ssv?reward_amount=not_a_number");
+        let err = bad_req.query::<TypedQuerySample>().unwrap_err();
+        assert_eq!(err.status_code(), 400);
     }
 }
