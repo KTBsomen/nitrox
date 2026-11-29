@@ -90,7 +90,7 @@ In traditional Rust web frameworks, sharing state across route handlers typicall
 
 ```toml
 [dependencies]
-nitrox = "0.0.2"
+nitrox = { git = "https://github.com/KTBsomen/nitrox" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
