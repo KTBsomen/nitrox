@@ -31,6 +31,7 @@ Whether you are an experienced Rustacean or a JavaScript/TypeScript developer wr
 | [**Application State & Databases**](STATE.md) | How to safely share state (PostgreSQL, MongoDB, Redis) without mutex deadlocks or runtime cloning. |
 | [**Quick Start Guide**](QUICKSTART.md) | Build a working REST API with Nitrox in under 5 minutes. |
 | [**Multipart File Uploads**](UPLOAD.md) | High-speed file uploads, streaming disk storage, and MIME type validation. |
+| [**WebSockets & Real-Time Rooms**](WEBSOCKETS.md) | Connection hub, multi-room broadcasting, 1-to-1 messaging, `WsHandler`, and `tokio-tungstenite` integration. |
 | [**Production Deployment**](DEPLOYMENT.md) | Docker containers, systemd services, reverse proxies, and production tuning. |
 | [**AI Context Reference (llms.txt)**](llms.txt) | Machine-readable framework reference formatted specifically for AI coding assistants. |
 | [**AI Full Manual (llms-full.txt)**](llms-full.txt) | Complete single-file documentation export for instant AI ingestion. |

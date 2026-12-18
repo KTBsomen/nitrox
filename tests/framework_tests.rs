@@ -497,3 +497,145 @@ async fn test_or_nitrox_error_and_safe_default_responses() {
     );
     let _ = (h_99, req_99);
 }
+
+#[tokio::test]
+async fn test_live_websocket_upgrade_rooms_auth_and_disconnect() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[derive(Clone)]
+    struct WsAuthUser {
+        name: String,
+    }
+
+    struct WsTestState {
+        ws: WsServer,
+    }
+
+    let app = Nitrox::with_state(WsTestState {
+        ws: WsServer::new(),
+    });
+
+    // Room chat route with automatic WsServer attach + cleanup on disconnect
+    app.ws("/ws/chat/:room", |mut socket| async move {
+        let room = socket
+            .param("room")
+            .cloned()
+            .unwrap_or_else(|| "lobby".to_string());
+        socket.attach(&socket.state.ws);
+        socket.state.ws.join_room(&room, socket.id().to_string());
+
+        let _ = socket
+            .send_json(&serde_json::json!({ "joined": room, "id": socket.id() }))
+            .await;
+
+        while let Some(msg) = socket.recv().await {
+            match msg {
+                WsMessage::Text(text) => {
+                    socket
+                        .state
+                        .ws
+                        .broadcast_to_room(&room, WsMessage::Text(text))
+                        .await;
+                }
+                WsMessage::Close => break,
+                _ => {}
+            }
+        }
+    });
+
+    // Authenticated WebSocket route: validates ?token=... BEFORE upgrading
+    let ws_auth = |mut req: Request<WsTestState>, res: Response, next: Next<WsTestState>| async move {
+        if req.query_param("token") != Some("valid-secret") {
+            return res.status(401).json(serde_json::json!({ "error": "Unauthorized" }));
+        }
+        req.set(WsAuthUser {
+            name: "alice".to_string(),
+        });
+        next(req, res).await
+    };
+
+    app.ws_with("/ws/private", ws_auth, |mut socket| async move {
+        let user = socket.must_get::<WsAuthUser>().clone();
+        let _ = socket.send_text(format!("hello:{}", user.name)).await;
+        while let Some(msg) = socket.recv().await {
+            if let WsMessage::Text(text) = msg {
+                let _ = socket.send_text(format!("{}:{}", user.name, text)).await;
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    let ws_hub = app.state().ws.clone();
+
+    let server_task = tokio::spawn(async move {
+        let _ = app.serve_listener(listener).await;
+    });
+
+    // 1. Connect two real WebSocket clients to /ws/chat/lobby
+    let url = format!("ws://127.0.0.1:{}/ws/chat/lobby", port);
+    let (mut client1, resp1) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("client1 connect");
+    assert_eq!(resp1.status().as_u16(), 101);
+
+    let (mut client2, resp2) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("client2 connect");
+    assert_eq!(resp2.status().as_u16(), 101);
+
+    // Read welcome JSON messages
+    let welcome1 = client1.next().await.unwrap().unwrap();
+    assert!(welcome1.to_text().unwrap().contains("\"joined\":\"lobby\""));
+    let welcome2 = client2.next().await.unwrap().unwrap();
+    assert!(welcome2.to_text().unwrap().contains("\"joined\":\"lobby\""));
+
+    assert_eq!(ws_hub.connection_count(), 2);
+    assert_eq!(ws_hub.room("lobby").count(), 2);
+
+    // 2. Client 1 sends message -> broadcast_to_room delivers to both Client 1 and Client 2
+    client1
+        .send(Message::Text("hello room".into()))
+        .await
+        .unwrap();
+
+    let recv1 = client1.next().await.unwrap().unwrap();
+    let recv2 = client2.next().await.unwrap().unwrap();
+    assert_eq!(recv1.to_text().unwrap(), "hello room");
+    assert_eq!(recv2.to_text().unwrap(), "hello room");
+
+    // 3. Unauthenticated /ws/private handshake must be rejected with HTTP 401 before upgrade
+    let unauth_url = format!("ws://127.0.0.1:{}/ws/private?token=wrong", port);
+    let err = tokio_tungstenite::connect_async(&unauth_url)
+        .await
+        .expect_err("unauthenticated WS handshake must be rejected");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        other => panic!("Expected HTTP 401 rejection, got: {:?}", other),
+    }
+
+    // 4. Authenticated /ws/private handshake succeeds and receives middleware data via must_get
+    let auth_url = format!("ws://127.0.0.1:{}/ws/private?token=valid-secret", port);
+    let (mut auth_client, auth_resp) = tokio_tungstenite::connect_async(&auth_url)
+        .await
+        .expect("authenticated WS handshake must succeed");
+    assert_eq!(auth_resp.status().as_u16(), 101);
+    let greeting = auth_client.next().await.unwrap().unwrap();
+    assert_eq!(greeting.to_text().unwrap(), "hello:alice");
+
+    // 5. Closing client1 automatically unregisters from WsServer & leaves "lobby" via Drop
+    let _ = client1.close(None).await;
+    drop(client1);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(ws_hub.connection_count(), 1);
+    assert_eq!(ws_hub.room("lobby").count(), 1);
+
+    let _ = client2.close(None).await;
+    let _ = auth_client.close(None).await;
+    server_task.abort();
+}

@@ -53,6 +53,10 @@ path = "examples/state_benchmark/main.rs"
 name = "modular_api"
 path = "examples/modular_api/main.rs"
 
+[[example]]
+name = "websocket_demo"
+path = "examples/websocket_demo/main.rs"
+
 [[test]]
 name = "framework_tests"
 path = "tests/framework_tests.rs"
@@ -116,6 +120,9 @@ version = "2.0.21"
 [dependencies.tokio]
 version = "1.54.1"
 features = ["full"]
+
+[dependencies.tokio-tungstenite]
+version = "0.28"
 
 [dependencies.tracing]
 version = "0.1.44"

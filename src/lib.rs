@@ -302,7 +302,7 @@ pub use response::Response;
 pub use router::{RouteBuilder, Router};
 pub use static_files::{static_handler, StaticConfig};
 pub use upload::{UploadConfig, UploadedFile, Uploader};
-pub use websocket::{WsMessage, WsRoom, WsServer};
+pub use websocket::{WebSocket, WsConfig, WsMessage, WsRoom, WsServer};
 
 #[cfg(target_os = "linux")]
 pub use tikv_jemallocator;
@@ -368,7 +368,7 @@ pub mod prelude {
         parse_boundary, parse_multipart, FileNaming, MultipartField, StorageType, UploadConfig,
         UploadError, UploadedFile, Uploader,
     };
-    pub use crate::websocket::{WsMessage, WsRoom, WsServer};
+    pub use crate::websocket::{WebSocket, WsConfig, WsMessage, WsRoom, WsServer};
     pub use crate::enable_jemalloc;
     pub use async_trait::async_trait;
     pub use serde::{Deserialize, Serialize};

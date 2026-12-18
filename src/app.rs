@@ -25,6 +25,7 @@ use crate::middleware::{IntoMiddlewareChain, MiddlewareFn, MiddlewareStack, Next
 use crate::request::Request;
 use crate::response::{IntoResponse, Response};
 use crate::router::Router;
+use crate::websocket::WebSocket;
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -550,6 +551,31 @@ impl<S: Send + Sync + 'static> Nitrox<S> {
         self
     }
 
+    /// Register a WebSocket route (`ws://` / `wss://` handled on the same port as HTTP).
+    pub fn ws<F, Fut>(&self, path: &str, handler: F) -> &Self
+    where
+        F: Fn(WebSocket<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(mut router) = self.router.write() {
+            router.ws(path, handler);
+        }
+        self
+    }
+
+    /// Register a WebSocket route with route-level middleware(s) executing before the handshake.
+    pub fn ws_with<M, F, Fut>(&self, path: &str, middlewares: M, handler: F) -> &Self
+    where
+        M: IntoMiddlewareChain<S>,
+        F: Fn(WebSocket<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(mut router) = self.router.write() {
+            router.ws_with(path, middlewares, handler);
+        }
+        self
+    }
+
     /// Internal method to register a route
     fn route<F, Fut, Res>(&self, method: Method, path: &str, handler: F) -> &Self
     where
@@ -587,7 +613,13 @@ impl<S: Send + Sync + 'static> Nitrox<S> {
         let listener = TcpListener::bind(addr).await?;
 
         callback();
+        self.serve_listener(listener).await
+    }
 
+    /// Serve HTTP and WebSocket connections on an already-bound [`TcpListener`].
+    ///
+    /// Useful for binding ephemeral ports (`127.0.0.1:0`) in tests or systemd socket activation.
+    pub async fn serve_listener(self, listener: TcpListener) -> Result<()> {
         // Freeze application state into an immutable ServerState (Zero runtime locks)
         let server_state = Arc::new(self.build_server_state());
 
@@ -631,7 +663,7 @@ impl<S: Send + Sync + 'static> Nitrox<S> {
                 let mut builder = http1::Builder::new();
                 builder.pipeline_flush(true);
 
-                if let Err(err) = builder.serve_connection(io, service).await {
+                if let Err(err) = builder.serve_connection(io, service).with_upgrades().await {
                     error!("Error serving connection: {:?}", err);
                 }
             });

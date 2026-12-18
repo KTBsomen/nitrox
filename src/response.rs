@@ -273,7 +273,10 @@ impl Response {
 
     /// Convert to hyper Response with zero-copy header move and automatic content-length
     pub fn into_hyper(mut self) -> hyper::Response<Full<Bytes>> {
-        if !self.headers.contains_key(header::CONTENT_LENGTH) {
+        if self.status != StatusCode::SWITCHING_PROTOCOLS
+            && self.status != StatusCode::NO_CONTENT
+            && !self.headers.contains_key(header::CONTENT_LENGTH)
+        {
             self.headers.insert(
                 header::CONTENT_LENGTH,
                 header::HeaderValue::from(self.body.len()),

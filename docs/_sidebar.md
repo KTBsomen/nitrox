@@ -11,6 +11,7 @@
 
 * **Core Framework Guides**
   * [Middleware Master Guide](MIDDLEWARE.md)
+  * [WebSockets & Real-Time Rooms](WEBSOCKETS.md)
   * [Multipart File Uploads](UPLOAD.md)
   * [Production Deployment](DEPLOYMENT.md)
 

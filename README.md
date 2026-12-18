@@ -532,14 +532,29 @@ app.use_middleware(rate_limiter(config));
 
 ### WebSocket Support
 
-Broadcast messages and manage real-time communication rooms:
+Handle native browser `ws://` and reverse-proxied `wss://` WebSocket connections directly on the same HTTP port via `app.ws(...)` and `app.ws_with(...)`, with built-in `WsServer` room broadcasting and automatic cleanup on disconnect:
 
 ```rust
-use nitrox::websocket::{WsServer, WsMessage};
+use nitrox::prelude::*;
 
-let ws = WsServer::new();
-ws.broadcast(WsMessage::Text("Service update notice".into())).await;
+struct AppState { ws: WsServer }
+
+let app = Nitrox::with_state(AppState { ws: WsServer::new() });
+
+app.ws("/ws/chat/:room", |mut socket| async move {
+    let room = socket.param("room").cloned().unwrap_or_else(|| "lobby".into());
+    socket.attach(&socket.state.ws);
+    socket.state.ws.join_room(&room, socket.id().to_string());
+
+    while let Some(msg) = socket.recv().await {
+        if let WsMessage::Text(text) = msg {
+            socket.state.ws.broadcast_to_room(&room, WsMessage::Text(text)).await;
+        }
+    }
+});
 ```
+
+Run the interactive browser demo (`cargo run --example websocket_demo`) and see the [WebSockets Guide](docs/WEBSOCKETS.md) for echo, multi-room chat, auth middleware (`ws_with`), HTTP-to-WS notifications, and `wss://` proxy deployment.
 
 ---
 

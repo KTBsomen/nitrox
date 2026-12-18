@@ -61,6 +61,7 @@ When generating Rust code that uses Nitrox, ALWAYS adhere to the following rules
 - [Application State & Databases](STATE.md): Safe state sharing, connection pooling, and concurrency anti-patterns.
 - [Quick Start Guide](QUICKSTART.md): 5-minute setup and basic REST API.
 - [Multipart File Uploads](UPLOAD.md): Streaming file uploads and MIME validation.
+- [WebSockets & Real-Time Rooms](WEBSOCKETS.md): Native `app.ws` / `app.ws_with` (`tokio-tungstenite` + Hyper upgrades), `WebSocket<S>`, `WsServer`, `WsRoom`, and `wss://` proxy setups.
 - [Production Deployment](DEPLOYMENT.md): Docker, systemd, reverse proxy (Caddy/Nginx) setup.
 - [Full Documentation Export (llms-full.txt)](llms-full.txt): Complete framework reference in a single text file.
 

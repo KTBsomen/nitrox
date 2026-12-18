@@ -138,7 +138,19 @@ pub trait NitroxResultExt<T> {
 
 // Global Error Hook on Nitrox<S>:
 // app.on_error(|err, ctx, res| async move { res.json(json!({ "error": err.public_message() })) });
+
+// Native WebSockets (`app.ws`, `app.ws_with`, `router.ws`, `router.ws_with`, `RouteBuilder::ws`):
+// app.ws("/ws/chat/:room", |mut socket: WebSocket<S>| async move {
+//     socket.attach(&socket.state.ws); // registers & auto-unregisters on disconnect
+//     socket.state.ws.join_room("lobby", socket.id().to_string());
+//     while let Some(msg) = socket.recv().await { ... }
+// });
+pub struct WebSocket<S = ()>; // id(), state, param(), query(), must_get(), attach(&ws), recv().await, send(msg).await, send_text().await, send_json().await, close().await
+pub struct WsServer; // new(), register(id, tx), unregister(&id), send_to(&id, msg), broadcast(msg), broadcast_to_room(room, msg), room(name), join_room(room, id), leave_room(room, &id), connection_count(), connections()
+pub enum WsMessage { Text(String), Binary(Vec<u8>), Ping(Vec<u8>), Pong(Vec<u8>), Close }
+pub struct WsRoom; // new(name), join(id), leave(&id), members(), name(), count()
 ```
+Note: `app.ws` / `router.ws` handle native RFC 6455 HTTP-to-WebSocket upgrades on the same port as HTTP (working seamlessly for both `ws://` and reverse-proxied `wss://`).
 
 ---
 

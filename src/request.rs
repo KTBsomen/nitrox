@@ -431,6 +431,29 @@ impl<S> Request<S> {
     pub fn extensions_mut(&mut self) -> &mut Extensions {
         &mut self.extensions
     }
+
+    /// Consume the request into owned parts for zero-copy WebSocket upgrade handoff.
+    pub(crate) fn into_ws_parts(
+        self,
+    ) -> (
+        Uri,
+        HeaderMap,
+        HashMap<String, String>,
+        HashMap<String, String>,
+        SocketAddr,
+        Arc<S>,
+        Extensions,
+    ) {
+        (
+            self.uri,
+            self.headers,
+            self.params,
+            self.query,
+            self.remote_addr,
+            self.state,
+            self.extensions,
+        )
+    }
 }
 
 #[cfg(test)]

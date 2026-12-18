@@ -6,6 +6,7 @@ use crate::app::HandlerFn;
 use crate::middleware::{compose_middleware_chain, IntoMiddlewareChain, MiddlewareFn, Next};
 use crate::request::Request;
 use crate::response::{IntoResponse, Response};
+use crate::websocket::{upgrade_request, WebSocket, WsConfig};
 
 use hyper::Method;
 use matchit::Router as MatchitRouter;
@@ -323,6 +324,33 @@ impl<S: Send + Sync + 'static> Router<S> {
         self.register_with(Method::PATCH, path, middlewares, handler)
     }
 
+    /// Register a WebSocket route on this router (`ws://` / `wss://` on the same HTTP port).
+    pub fn ws<F, Fut>(&mut self, path: &str, handler: F) -> &mut Self
+    where
+        F: Fn(WebSocket<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register_route(Method::GET, path, move |req, _res| {
+            let handler = Arc::clone(&handler);
+            async move { upgrade_request(req, move |ws| handler(ws), WsConfig::default()) }
+        })
+    }
+
+    /// Register a WebSocket route with route-level middleware(s) running before the `101` upgrade.
+    pub fn ws_with<M, F, Fut>(&mut self, path: &str, middlewares: M, handler: F) -> &mut Self
+    where
+        M: IntoMiddlewareChain<S>,
+        F: Fn(WebSocket<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register_with(Method::GET, path, middlewares, move |req, _res| {
+            let handler = Arc::clone(&handler);
+            async move { upgrade_request(req, move |ws| handler(ws), WsConfig::default()) }
+        })
+    }
+
     /// Create a fluent route builder for attaching chained middlewares or multiple HTTP verbs on a path.
     pub fn route(&mut self, path: &str) -> RouteBuilder<'_, S> {
         RouteBuilder {
@@ -435,6 +463,19 @@ impl<'a, S: Send + Sync + 'static> RouteBuilder<'a, S> {
         Res: IntoResponse,
     {
         self.register_verb(Method::PATCH, handler)
+    }
+
+    /// Register a WebSocket handler on this route (preserving any middlewares added via `.use_middleware` / `.wrap`).
+    pub fn ws<F, Fut>(self, handler: F) -> Self
+    where
+        F: Fn(WebSocket<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register_verb(Method::GET, move |req, _res| {
+            let handler = Arc::clone(&handler);
+            async move { upgrade_request(req, move |ws| handler(ws), WsConfig::default()) }
+        })
     }
 }
 
